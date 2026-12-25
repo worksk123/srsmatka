@@ -1,0 +1,13 @@
+<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="robots" content="noindex">
+<title>SRS Matka admin</title><link rel="icon" href="/favicon.svg"><link rel="stylesheet" href="/fonts.css"><link rel="stylesheet" href="/admin/admin.css"></head>
+<body>
+<form id="login" class="login"><h1>SRS Matka admin</h1><label>Admin key<input type="password" id="key" autocomplete="current-password" required></label><p class="err" role="alert"></p><button class="btn">Open panel</button></form>
+<div id="panel" hidden>
+  <header><strong class="brand">SRS Matka admin</strong><nav id="tabs"><button data-tab="overview">Aaj</button><button data-tab="players">Players</button><button data-tab="results">Results</button><button data-tab="settings">Settings</button></nav><button id="out" class="plain">Log out</button></header>
+  <main id="main"></main>
+</div>
+<div id="toast" role="status"></div>
+<script type="module" src="/admin/admin.js"></script>
+</body></html>
