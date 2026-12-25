@@ -1,7 +1,16 @@
 // SRS Matka API. Points-only: no deposits, withdrawals, transfers or manual credits exist here by design.
-const ROUND = 5 * 60 * 1000;
-const STAKES = [10, 20, 50, 100, 200];
-const MAX_GUESSES = 10;
+// Every draw lands on a 5 minute mark, so one refresh per mark covers all markets.
+const MIN = 60000;
+const MARKETS = [
+  { id: 'chai', name: 'Chai Bazaar', cycle: 10 * MIN, offset: 0 },
+  { id: 'patang', name: 'Patang Bazaar', cycle: 10 * MIN, offset: 5 * MIN },
+  { id: 'rickshaw', name: 'Rickshaw Bazaar', cycle: 20 * MIN, offset: 0 },
+  { id: 'laddu', name: 'Laddu Bazaar', cycle: 20 * MIN, offset: 10 * MIN },
+  { id: 'dhol', name: 'Dhol Bazaar', cycle: 30 * MIN, offset: 0 },
+  { id: 'monsoon', name: 'Monsoon Bazaar', cycle: 60 * MIN, offset: 30 * MIN },
+];
+const RATES = { single: 9, jodi: 90, sp: 140, dp: 280, tp: 700, half: 1000, full: 10000 };
+const MIN_STAKE = 10, MAX_STAKE = 500, MAX_BIDS = 20;
 const SESSION_DAYS = 60;
 const DAY = 86400000;
 
@@ -35,30 +44,61 @@ function drawPanna() {
   return sortPanna(out);
 }
 const digitOf = (p) => String([...p].reduce((s, c) => s + +c, 0) % 10);
-const pannaRate = (v) => ({ 1: 700, 2: 280, 3: 140 })[new Set(v).size];
-function payout(g, r) {
-  if (g.type === 'single') return g.value === digitOf(r.p1) ? g.stake * 9 : 0;
-  if (g.type === 'jodi') return g.value === digitOf(r.p1) + digitOf(r.p2) ? g.stake * 90 : 0;
-  return g.value === r.p1 ? g.stake * pannaRate(g.value) : 0;
+const isPanna = (v, kinds) => /^\d{3}$/.test(v) && sortPanna([...v].map(Number)) === v && (!kinds || new Set(v).size === kinds);
+function validBid(type, v) {
+  if (type === 'single') return /^\d$/.test(v);
+  if (type === 'jodi') return /^\d\d$/.test(v);
+  if (type === 'sp') return isPanna(v, 3);
+  if (type === 'dp') return isPanna(v, 2);
+  if (type === 'tp') return isPanna(v, 1);
+  const [a, b, extra] = v.split('-');
+  if (extra !== undefined || !b) return false;
+  if (type === 'full') return isPanna(a) && isPanna(b);
+  return type === 'half' && ((isPanna(a) && /^\d$/.test(b)) || (/^\d$/.test(a) && isPanna(b)));
+}
+function isWin(b, open, close) {
+  const mine = b.session === 'open' ? open : close;
+  if (b.type === 'single') return b.value === digitOf(mine);
+  if (b.type === 'jodi') return b.value === digitOf(open) + digitOf(close);
+  if (b.type === 'full') return b.value === `${open}-${close}`;
+  if (b.type === 'half') return b.value === `${open}-${digitOf(close)}` || b.value === `${digitOf(open)}-${close}`;
+  return b.value === mine;
+}
+// Jodi and sangam need both pannas, so they close with the open draw and pay after the close draw.
+const needsBoth = (type) => type === 'jodi' || type === 'half' || type === 'full';
+function timing(m, now) {
+  const round = Math.floor((now - m.offset) / m.cycle), start = round * m.cycle + m.offset;
+  return { round, openAt: start + m.cycle / 2, closeAt: start + m.cycle };
 }
 
-// A result is drawn at random only after its round has ended, so nobody can know or set it in advance.
-async function ensureRounds(db, ids) {
-  const marks = ids.map(() => '?').join(',');
-  const read = async () => (await db.prepare(`SELECT id,p1,p2 FROM rounds WHERE id IN (${marks}) ORDER BY id DESC`).bind(...ids).all()).results;
-  let rows = await read();
-  if (rows.length < ids.length) {
-    const have = new Set(rows.map((r) => r.id));
-    await db.batch(ids.filter((i) => !have.has(i)).map((i) => db.prepare('INSERT OR IGNORE INTO rounds VALUES (?,?,?)').bind(i, drawPanna(), drawPanna())));
-    rows = await read();
+// Callers only pass keys whose draw time has already gone by. The panna is picked at random at that
+// moment, so nobody can know or set it in advance. Keys are built from the fixed list above.
+async function ensureDraws(db, keys) {
+  const out = {};
+  for (let i = 0; i < keys.length; i += 60) {
+    const part = keys.slice(i, i + 60);
+    const read = async () => (await db.prepare(`SELECT id,panna FROM draws WHERE id IN (${part.map((k) => `'${k}'`).join(',')})`).all()).results.forEach((r) => (out[r.id] = r.panna));
+    await read();
+    const missing = part.filter((k) => !out[k]);
+    if (missing.length) {
+      await db.batch(missing.map((k) => db.prepare('INSERT OR IGNORE INTO draws VALUES (?,?)').bind(k, drawPanna())));
+      await read();
+    }
   }
-  return rows;
+  return out;
 }
-async function settle(db, userId, current) {
-  const open = (await db.prepare('SELECT * FROM guesses WHERE user_id=? AND settled=0 AND round<?').bind(userId, current).all()).results;
-  if (!open.length) return;
-  const rounds = new Map((await ensureRounds(db, [...new Set(open.map((g) => g.round))])).map((r) => [r.id, r]));
-  await db.batch(open.map((g) => db.prepare('UPDATE guesses SET settled=1, payout=? WHERE id=? AND settled=0').bind(payout(g, rounds.get(g.round)), g.id)));
+async function marketState(db, now) {
+  const info = MARKETS.map((m) => ({ m, t: timing(m, now) }));
+  const d = await ensureDraws(db, info.flatMap(({ m, t }) => [`${m.id}:${t.round - 1}:0`, `${m.id}:${t.round - 1}:1`, ...(now >= t.openAt ? [`${m.id}:${t.round}:0`] : [])]));
+  return info.map(({ m, t }) => ({ ...m, last: { round: t.round - 1, open: d[`${m.id}:${t.round - 1}:0`], close: d[`${m.id}:${t.round - 1}:1`] }, open: d[`${m.id}:${t.round}:0`] || null, round: t.round }));
+}
+async function settle(db, userId, now) {
+  const due = (await db.prepare('SELECT * FROM bids WHERE user_id=? AND settled=0 AND due<=?').bind(userId, now).all()).results;
+  if (!due.length) return;
+  const keyOf = (b, side) => `${b.market}:${b.round}:${side}`;
+  const closeOnly = (b) => b.session === 'close';
+  const d = await ensureDraws(db, [...new Set(due.flatMap((b) => (needsBoth(b.type) ? [keyOf(b, 0), keyOf(b, 1)] : [keyOf(b, closeOnly(b) ? 1 : 0)])))]);
+  await db.batch(due.map((b) => db.prepare('UPDATE bids SET settled=1, payout=? WHERE id=? AND settled=0').bind(isWin(b, d[keyOf(b, 0)], d[keyOf(b, 1)]) ? b.stake * RATES[b.type] : 0, b.id)));
 }
 
 async function settings(db) {
@@ -101,19 +141,17 @@ async function admin(route, request, env, db, ip) {
   if (request.method === 'GET' && route === 'admin/overview') {
     const old = now - 30 * DAY;
     await db.batch([
-      db.prepare('DELETE FROM guesses WHERE settled=1 AND created<?').bind(old),
+      db.prepare('DELETE FROM bids WHERE settled=1 AND created<?').bind(old),
       db.prepare('DELETE FROM limits WHERE reset<?').bind(now),
       db.prepare('DELETE FROM sessions WHERE created<?').bind(now - SESSION_DAYS * DAY),
     ]);
     const [totals, today, hours, modes] = await db.batch([
       db.prepare('SELECT COUNT(*) players, COALESCE(SUM(created>=?1),0) joined, COALESCE(SUM(seen>=?1),0) active, COALESCE(SUM(blocked),0) blocked FROM users').bind(dayStart),
-      db.prepare('SELECT COUNT(*) guesses, COALESCE(SUM(payout>0),0) wins FROM guesses WHERE created>=?').bind(dayStart),
-      db.prepare('SELECT CAST(created/3600000 AS INTEGER) h, COUNT(*) n FROM guesses WHERE created>=? GROUP BY h').bind((Math.floor(now / 3600000) - 23) * 3600000),
-      db.prepare('SELECT type, COUNT(*) n FROM guesses WHERE created>=? GROUP BY type').bind(dayStart),
+      db.prepare('SELECT COUNT(*) bids, COALESCE(SUM(payout>0),0) wins FROM bids WHERE created>=?').bind(dayStart),
+      db.prepare('SELECT CAST(created/3600000 AS INTEGER) h, COUNT(*) n FROM bids WHERE created>=? GROUP BY h').bind((Math.floor(now / 3600000) - 23) * 3600000),
+      db.prepare('SELECT type, COUNT(*) n FROM bids WHERE created>=? GROUP BY type').bind(dayStart),
     ]);
-    const cur = Math.floor(now / ROUND);
-    return json({ now, roundMs: ROUND, totals: totals.results[0], today: today.results[0], hours: hours.results, modes: modes.results,
-      results: await ensureRounds(db, Array.from({ length: 24 }, (_, i) => cur - 1 - i)), settings: await settings(db) });
+    return json({ now, totals: totals.results[0], today: today.results[0], hours: hours.results, types: modes.results, markets: await marketState(db, now), settings: await settings(db) });
   }
   if (request.method === 'GET' && route === 'admin/players') {
     const p = new URL(request.url).searchParams;
@@ -145,7 +183,7 @@ async function admin(route, request, env, db, ip) {
   }
   return fail('not_found', 404);
 }
-const removeUser = (db, id) => db.batch(['DELETE FROM sessions WHERE user_id=?', 'DELETE FROM guesses WHERE user_id=?', 'DELETE FROM users WHERE id=?'].map((q) => db.prepare(q).bind(id)));
+const removeUser = (db, id) => db.batch(['DELETE FROM sessions WHERE user_id=?', 'DELETE FROM bids WHERE user_id=?', 'DELETE FROM users WHERE id=?'].map((q) => db.prepare(q).bind(id)));
 
 export async function onRequest({ request, env, params }) {
   const db = env.DB;
@@ -157,7 +195,6 @@ export async function onRequest({ request, env, params }) {
     if (route.startsWith('admin/')) return await admin(route, request, env, db, ip);
 
     const now = Date.now();
-    const current = Math.floor(now / ROUND);
 
     if (post && (route === 'join' || route === 'login')) {
       const b = await request.json();
@@ -186,15 +223,23 @@ export async function onRequest({ request, env, params }) {
       return json({ top });
     }
 
+    if (!post && route === 'chart') {
+      const m = MARKETS.find((x) => x.id === new URL(request.url).searchParams.get('m'));
+      if (!m) return fail('bad_request');
+      const last = timing(m, now).round - 1;
+      const rounds = Array.from({ length: 36 }, (_, i) => last - i);
+      const d = await ensureDraws(db, rounds.flatMap((r) => [`${m.id}:${r}:0`, `${m.id}:${r}:1`]));
+      return json({ rows: rounds.map((r) => ({ at: (r + 1) * m.cycle + m.offset, open: d[`${m.id}:${r}:0`], close: d[`${m.id}:${r}:1`] })) });
+    }
+
     let user = await currentUser(db, request);
     if (!post && route === 'state') {
-      const results = await ensureRounds(db, Array.from({ length: 24 }, (_, i) => current - 1 - i));
-      const out = { now, roundMs: ROUND, results, ...(await settings(db)), user: null, guesses: [] };
+      const out = { now, rates: RATES, markets: await marketState(db, now), ...(await settings(db)), user: null, bids: [] };
       if (user) {
-        await settle(db, user.id, current);
+        await settle(db, user.id, now);
         user = await db.prepare('UPDATE users SET seen=? WHERE id=? RETURNING *').bind(now, user.id).first();
         out.user = publicUser(user, now);
-        out.guesses = (await db.prepare('SELECT id,round,type,value,stake,payout,settled FROM guesses WHERE user_id=? ORDER BY id DESC LIMIT 40').bind(user.id).all()).results;
+        out.bids = (await db.prepare('SELECT id,market,round,session,type,value,stake,payout,settled,due FROM bids WHERE user_id=? ORDER BY id DESC LIMIT 80').bind(user.id).all()).results;
       }
       return json(out);
     }
@@ -217,21 +262,35 @@ export async function onRequest({ request, env, params }) {
       const u = await db.prepare('UPDATE users SET points=points+?1, streak=CASE WHEN claim_day=?2-1 THEN streak+1 ELSE 1 END, claim_day=?2 WHERE id=?3 AND claim_day<>?2 RETURNING *').bind(daily, today, user.id).first();
       return u ? json({ ok: true, added: daily, user: publicUser(u, now) }) : fail('already_claimed', 409);
     }
-    if (post && route === 'guess') {
+    if (post && route === 'bid') {
       const b = await request.json();
-      const shape = { single: /^\d$/, jodi: /^\d\d$/, panna: /^\d{3}$/ }[b.type];
-      let value = String(b.value ?? '');
-      if (!shape || !shape.test(value) || !STAKES.includes(b.stake)) return fail('bad_request');
-      if (b.round !== current) return fail('round_over', 409);
+      const m = MARKETS.find((x) => x.id === b.market);
+      const list = b.bids;
+      if (!m || !Array.isArray(list) || !list.length || list.length > MAX_BIDS) return fail('bad_request');
+      const t = timing(m, now);
+      if (b.round !== t.round) return fail('round_over', 409);
       if ((await settings(db)).paused) return fail('paused', 409);
-      if (b.type === 'panna') value = sortPanna([...value].map(Number));
-      // The check and the insert are one statement, so parallel taps can't overspend.
-      const g = await db.prepare(`INSERT INTO guesses (user_id,round,type,value,stake,created)
-        SELECT id,?2,?3,?4,?5,?6 FROM users WHERE id=?1 AND points>=?5 AND (SELECT COUNT(*) FROM guesses WHERE user_id=?1 AND settled=0 AND round=?2)<?7
-        RETURNING id,round,type,value,stake,payout,settled`).bind(user.id, current, b.type, value, b.stake, now, MAX_GUESSES).first();
-      if (!g) return fail(user.points < b.stake ? 'low_points' : 'max_guesses', 409);
-      const u = await db.prepare('SELECT * FROM users WHERE id=?').bind(user.id).first();
-      return json({ ok: true, guess: g, user: publicUser(u, now) });
+      let total = 0;
+      for (const x of list) {
+        x.value = String(x.value ?? '');
+        if (!Object.hasOwn(RATES, x.type) || !validBid(x.type, x.value) || !['open', 'close'].includes(x.session)) return fail('bad_request');
+        if (!Number.isInteger(x.stake) || x.stake < MIN_STAKE || x.stake > MAX_STAKE || x.stake % 10) return fail('bad_stake');
+        if (needsBoth(x.type)) x.session = 'open';
+        if (x.session === 'open' && now >= t.openAt) return fail('open_over', 409);
+        total += x.stake;
+      }
+      if (total > user.points) return fail('low_points', 409);
+      const { n } = await db.prepare('SELECT COUNT(*) n FROM bids WHERE user_id=? AND settled=0 AND market=? AND round=?').bind(user.id, m.id, t.round).first();
+      if (n + list.length > MAX_BIDS) return fail('max_bids', 409);
+      try {
+        // One transaction: if any bid would push points below zero, the CHECK undoes all of them.
+        await db.batch(list.map((x) => db.prepare('INSERT INTO bids (user_id,market,round,session,type,value,stake,due,created) VALUES (?,?,?,?,?,?,?,?,?)')
+          .bind(user.id, m.id, t.round, x.session, x.type, x.value, x.stake, needsBoth(x.type) || x.session === 'close' ? t.closeAt : t.openAt, now)));
+      } catch (e) {
+        if (/CHECK/i.test(String(e))) return fail('low_points', 409);
+        throw e;
+      }
+      return json({ ok: true, placed: list.length, total });
     }
     return fail('not_found', 404);
   } catch (e) {

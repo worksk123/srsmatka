@@ -2,7 +2,7 @@
 
 Free points number game. Points have no cash value: there is no deposit, withdrawal, transfer or manual credit.
 
-- `public/` game (`/`) and admin panel (`/admin/`)
+- `public/` game (`/`) and admin panel (`/admin/`). Six invented markets, seven game types, all in English
 - `functions/api/[[path]].js` API (Cloudflare Pages Functions)
 - `schema.sql` D1 database
 
